@@ -1,0 +1,228 @@
+// whyslow: split one gunicorn sync request into queued / off-CPU / CPU / GC time
+// and count DB round trips.
+//
+// This is a template: run it through whyslow.py, which fills in the binaries to probe
+// (or drops the GC / SQL-text blocks when a binary isn't there):
+//   sudo python3 whyslow.py --port 8000 --db 3306
+//
+// $1 = app port, $2 = DB port.
+// No BEGIN/END blocks: Ubuntu's bpftrace 0.14 binary is stripped of the symbols they attach to.
+// Maps left over at exit get printed, and whyslow.py ignores those lines.
+
+// TCP state changes (1 = ESTABLISHED, 2 = SYN_SENT, 3 = SYN_RECV), one block so bpftrace 0.14 attaches once.
+tracepoint:sock:inet_sock_set_state
+/args->protocol == 6/
+{
+    // a client connection enters the accept queue (SYN_RECV -> ESTABLISHED on our port)
+    // shortcut: never-accepted connections leak in @enq; use an LRU map in the libbpf rewrite
+    if (args->oldstate == 3 && args->newstate == 1 && args->sport == $1) {
+        @enq[(uint64)args->skaddr] = nsecs;
+    }
+    // the worker connects out (to the DB, Redis, an API) during a request: time the handshake. The answer
+    // arrives in softirq context, under some other tid, so this is keyed by socket and remembers the worker
+    if (args->newstate == 2 && @sock[(uint64)tid]) {
+        @cts[(uint64)args->skaddr] = nsecs;
+        @ctid[(uint64)args->skaddr] = tid;
+        @cport[(uint64)args->skaddr] = args->dport;
+        @cpend[(uint64)tid] = (uint64)args->skaddr;
+    }
+    // handshake over: answered (ESTABLISHED) or given up (anything else); skc_daddr is the first 4 bytes of the sock
+    if (args->oldstate == 2 && @cts[(uint64)args->skaddr]) {
+        printf("C %d %lld %lld %lld %d\n", @ctid[(uint64)args->skaddr], *(uint32 *)args->skaddr,
+               @cport[(uint64)args->skaddr], nsecs - @cts[(uint64)args->skaddr], args->newstate == 1);
+        delete(@cpend[(uint64)@ctid[(uint64)args->skaddr]]);
+        delete(@cts[(uint64)args->skaddr]);
+        delete(@ctid[(uint64)args->skaddr]);
+        delete(@cport[(uint64)args->skaddr]);
+    }
+}
+
+// Worker pulls the connection off the queue: queued time = now - enqueue time.
+kretprobe:inet_csk_accept
+/retval && @enq[(uint64)retval]/
+{
+    @queued[(uint64)tid] = nsecs - @enq[(uint64)retval];
+    delete(@enq[(uint64)retval]);
+    @sock[(uint64)tid] = retval;
+    @start[(uint64)tid] = nsecs;
+    // also keeps @gc defined when whyslow.py strips the GC probes, so the printf below still compiles
+    @gc[(uint64)tid] = (uint64)0;
+}
+
+// The accepted socket becomes an fd in the worker.
+tracepoint:syscalls:sys_exit_accept4,
+tracepoint:syscalls:sys_exit_accept
+/@sock[(uint64)tid] && args->ret >= 0/
+{
+    @fd[(uint64)tid] = args->ret;
+}
+
+// Remember the receive buffer of the first read on that fd (the request line).
+tracepoint:syscalls:sys_enter_recvfrom
+/@sock[(uint64)tid] && !@seen[(uint64)tid] && args->fd == @fd[(uint64)tid]/
+{
+    // store as a plain number (a pointer can't go in a predicate); uptr() below marks it as user memory again
+    @ubuf[(uint64)tid] = (uint64)args->ubuf;
+}
+
+// Emit the request line once, with %r so \r\n stays on one output line.
+tracepoint:syscalls:sys_exit_recvfrom
+/@ubuf[(uint64)tid] && args->ret > 0/
+{
+    printf("U %d %r\n", tid, buf(uptr(@ubuf[(uint64)tid]), 64));
+    @seen[(uint64)tid] = 1;
+    delete(@ubuf[(uint64)tid]);
+}
+
+// Track off-CPU time for the worker's request only.
+tracepoint:sched:sched_switch
+{
+    if (@sock[(uint64)args->prev_pid]) {
+        @offts[(uint64)args->prev_pid] = nsecs;
+    }
+    if (@offts[(uint64)args->next_pid]) {
+        // bpftrace 0.14 can't parse `+=` with an expression on the right, so spell it out
+        @offcpu[(uint64)args->next_pid] = @offcpu[(uint64)args->next_pid] + (nsecs - @offts[(uint64)args->next_pid]);
+        delete(@offts[(uint64)args->next_pid]);
+    }
+}
+
+// Python GC start/done inside the worker.
+// GC-BEGIN
+usdt:PYTHON_BIN:python:gc__start
+/@sock[(uint64)tid]/
+{
+    @gcts[(uint64)tid] = nsecs;
+}
+
+usdt:PYTHON_BIN:python:gc__done
+/@gcts[(uint64)tid]/
+{
+    @gc[(uint64)tid] = @gc[(uint64)tid] + (nsecs - @gcts[(uint64)tid]);
+    delete(@gcts[(uint64)tid]);
+}
+// GC-END
+
+// The query text, read where the MySQL client library takes it (before TLS, so encrypted connections work too).
+// str() gets 199 bytes of text (BPFTRACE_STRLEN=200, set by whyslow.py, includes the NUL), so a longer
+// query is read from its last 199 bytes: the FROM/WHERE end says the most about which query it is.
+// The text is read when the call returns, together with how long it took (the caller still holds the buffer).
+// SQL-BEGIN
+uprobe:MYSQL_LIB:mysql_real_query
+/@sock[(uint64)tid]/
+{
+    @qptr[(uint64)tid] = arg1;
+    @qlen[(uint64)tid] = arg2;
+    @qstart[(uint64)tid] = nsecs;
+}
+
+uretprobe:MYSQL_LIB:mysql_real_query
+/@qstart[(uint64)tid]/
+{
+    $q = @qptr[(uint64)tid];
+    if (@qlen[(uint64)tid] > 199) {
+        $q = @qptr[(uint64)tid] + @qlen[(uint64)tid] - 199;
+    }
+    printf("Q %d %lld %lld %s\n", tid, @qlen[(uint64)tid], nsecs - @qstart[(uint64)tid], str(uptr($q), 200));
+    // cleaned up here, not in tcp_close: these maps don't exist when whyslow.py drops this block
+    delete(@qptr[(uint64)tid]);
+    delete(@qlen[(uint64)tid]);
+    delete(@qstart[(uint64)tid]);
+}
+// SQL-END
+
+// TCP sends from the worker during a request: to the DB port they are queries; anything else
+// (Redis, an HTTP API...) is an outside call. Both are timed from the send until the reply arrives.
+kprobe:tcp_sendmsg
+/@sock[(uint64)tid]/
+{
+    // shortcut: skc_dport is at byte 12 of struct sock on kernel 6.8 (read from BTF, but this bpftrace
+    // build can't use BTF types); CO-RE in the libbpf rewrite finds the offset per kernel
+    // skc_dport is big-endian; swap bytes. New variable because bpftrace won't re-type $p from u16 to u64.
+    $p = *(uint16 *)(arg0 + 12);
+    $dport = ($p >> 8) | (($p << 8) & 0xff00);
+    if ($dport == $2) {
+        @sql[(uint64)tid] = @sql[(uint64)tid] + 1;
+        // a query's wait starts at its first send and ends when the DB's reply comes back
+        if (!@qts[(uint64)tid]) {
+            @qts[(uint64)tid] = nsecs;
+            @dbsk[(uint64)tid] = arg0;
+        }
+    } else {
+        // the response to our own client goes out on the request socket: that's not a call
+        if ((uint64)arg0 != @sock[(uint64)tid] && !@ots[(uint64)tid]) {
+            @ots[(uint64)tid] = nsecs;
+            @osk[(uint64)tid] = arg0;
+            @oport[(uint64)tid] = $dport;
+            // skc_daddr, the first 4 bytes of struct sock (IPv4; 0 on an IPv6 socket)
+            @oaddr[(uint64)tid] = *(uint32 *)arg0;
+        }
+    }
+}
+
+// A read on a socket we're waiting on: the reply has arrived when it returns with data.
+kprobe:tcp_recvmsg
+/@sock[(uint64)tid]/
+{
+    if (@qts[(uint64)tid] && @dbsk[(uint64)tid] == arg0) {
+        @inrecv[(uint64)tid] = 1;
+    }
+    if (@ots[(uint64)tid] && @osk[(uint64)tid] == arg0) {
+        @oin[(uint64)tid] = 1;
+    }
+}
+
+// Only a read that got data ends the wait (non-blocking reads return EAGAIN first).
+// tcp_recvmsg returns int, so cast before checking the sign.
+kretprobe:tcp_recvmsg
+/@sock[(uint64)tid] && (int32)retval > 0/
+{
+    if (@inrecv[(uint64)tid]) {
+        @sqlt[(uint64)tid] = @sqlt[(uint64)tid] + (nsecs - @qts[(uint64)tid]);
+        delete(@qts[(uint64)tid]);
+        delete(@inrecv[(uint64)tid]);
+    }
+    // one line per outside call; whyslow.py adds them up per address
+    if (@oin[(uint64)tid]) {
+        printf("X %d %lld %lld %lld\n", tid, @oaddr[(uint64)tid], @oport[(uint64)tid], nsecs - @ots[(uint64)tid]);
+        delete(@ots[(uint64)tid]);
+        delete(@oin[(uint64)tid]);
+    }
+}
+
+// Request socket closed: sync workers close after every response, so emit the row.
+kprobe:tcp_close
+/@sock[(uint64)tid] == (uint64)arg0/
+{
+    // a connect still waiting when the request ends (e.g. gunicorn killed the hung worker): report it now,
+    // from this probe, so the line is printed before the R line instead of after it
+    if (@cpend[(uint64)tid]) {
+        $c = (uint64)@cpend[(uint64)tid];
+        printf("C %d %lld %lld %lld 0\n", tid, *(uint32 *)$c, @cport[$c], nsecs - @cts[$c]);
+        delete(@cts[$c]);
+        delete(@ctid[$c]);
+        delete(@cport[$c]);
+        delete(@cpend[(uint64)tid]);
+    }
+    // %lld, not %d: bpftrace 0.14 prints %d as 32-bit, so anything over 2.1 s wrapped negative
+    printf("R %d %lld %lld %lld %lld %lld %lld\n", tid, nsecs - @start[(uint64)tid], @queued[(uint64)tid], @offcpu[(uint64)tid], @gc[(uint64)tid], @sql[(uint64)tid], @sqlt[(uint64)tid]);
+    delete(@sock[(uint64)tid]);
+    delete(@start[(uint64)tid]);
+    delete(@queued[(uint64)tid]);
+    delete(@fd[(uint64)tid]);
+    delete(@seen[(uint64)tid]);
+    delete(@ubuf[(uint64)tid]);
+    delete(@offcpu[(uint64)tid]);
+    delete(@offts[(uint64)tid]);
+    delete(@gc[(uint64)tid]);
+    delete(@sql[(uint64)tid]);
+    delete(@qts[(uint64)tid]);
+    delete(@dbsk[(uint64)tid]);
+    delete(@inrecv[(uint64)tid]);
+    delete(@sqlt[(uint64)tid]);
+    delete(@ots[(uint64)tid]);
+    delete(@osk[(uint64)tid]);
+    delete(@oport[(uint64)tid]);
+    delete(@oaddr[(uint64)tid]);
+    delete(@oin[(uint64)tid]);
+}

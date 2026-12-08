@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>whyslow</title>
+<style>
+  :root {
+    color-scheme: light;
+    --surface-0: #f5f4f1;
+    --surface-1: #fcfcfb;
+    --border: #e4e2dc;
+    --text-primary: #0b0b0b;
+    --text-secondary: #52514e;
+    --part-queued: #2a78d6;
+    --part-sql: #eb6834;
+    --part-offcpu: #1baf7a;
+    --part-cpu: #eda100;
+    --part-gc: #e87ba4;
+    --good: #0ca30c;
+    --warning: #fab219;
+    --critical: #d03b3b;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) {
+      color-scheme: dark;
+      --surface-0: #111110;
+      --surface-1: #1a1a19;
+      --border: #2e2e2c;
+      --text-primary: #f0efec;
+      --text-secondary: #c3c2b7;
+      --part-queued: #3987e5;
+      --part-sql: #d95926;
+      --part-offcpu: #199e70;
+      --part-cpu: #c98500;
+      --part-gc: #d55181;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --surface-0: #111110;
+    --surface-1: #1a1a19;
+    --border: #2e2e2c;
+    --text-primary: #f0efec;
+    --text-secondary: #c3c2b7;
+    --part-queued: #3987e5;
+    --part-sql: #d95926;
+    --part-offcpu: #199e70;
+    --part-cpu: #c98500;
+    --part-gc: #d55181;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--surface-0);
+    color: var(--text-primary);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  main { max-width: 1120px; margin: 0 auto; padding: 24px 16px 48px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 16px; margin-bottom: 16px; }
+  h1 { font-size: 20px; margin: 0; }
+  h2 { font-size: 15px; margin: 0 0 8px; }
+  .muted { color: var(--text-secondary); }
+  .status { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+  .status::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--dot, var(--good)); }
+  .intro { margin: 6px 0 16px; }
+
+  .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0 0 16px; padding: 0; list-style: none; }
+  .legend li { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { width: 12px; height: 12px; border-radius: 3px; }
+
+  section {
+    background: var(--surface-1);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px;
+    margin-bottom: 16px;
+  }
+  .scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th { text-align: left; font-weight: 600; color: var(--text-secondary); font-size: 12px; padding: 0 8px 8px; }
+  td { padding: 8px; border-top: 1px solid var(--border); vertical-align: middle; }
+  .num { text-align: right; white-space: nowrap; }
+  .endpoint { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; white-space: nowrap; }
+  .barcell { width: 32%; min-width: 160px; }
+  .empty { color: var(--text-secondary); text-align: center; padding: 24px 8px; }
+
+  .bar { display: flex; gap: 2px; height: 14px; background: var(--surface-1); }
+  .seg { flex: 0 0 auto; min-width: 2px; }
+  .seg:first-child { border-radius: 4px 0 0 4px; }
+  .seg:last-child { border-radius: 0 4px 4px 0; }
+  .seg:only-child { border-radius: 4px; }
+
+  .badge {
+    display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 4px;
+    border: 1px solid var(--warning); font-size: 12px; font-weight: 600; white-space: nowrap;
+  }
+  .detail {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--text-secondary);
+    max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-top: 2px;
+  }
+  .nowrap { white-space: nowrap; }
+
+  .stats { display: flex; flex-wrap: wrap; gap: 4px 28px; align-items: baseline; }
+  .stat { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; margin-right: 4px; }
+  .advice { margin: 10px 0 0; padding-left: 10px; border-left: 3px solid var(--good); }
+  .advice.warn { border-left-color: var(--warning); }
+
+  .fixes { margin: 0; padding-left: 22px; }
+  .fixes li { padding: 10px 0; border-top: 1px solid var(--border); }
+  .fixes li:first-child { border-top: 0; padding-top: 2px; }
+  .saved { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .what { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; margin: 4px 0 2px; overflow-wrap: anywhere; }
+  .how { color: var(--text-secondary); }
+  .kind { margin-left: 8px; }
+
+  #tip {
+    position: fixed; pointer-events: none; display: none; z-index: 10;
+    background: var(--surface-1); color: var(--text-primary);
+    border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px;
+    box-shadow: 0 2px 8px rgb(0 0 0 / 0.15); font-size: 12px; white-space: nowrap;
+  }
+
+  @media (max-width: 640px) {
+    .hide-sm { display: none; }
+    .detail { max-width: 150px; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1 id="title">whyslow</h1>
+    <span id="status" class="status">connecting…</span>
+    <span id="count" class="muted"></span>
+  </header>
+  <section>
+    <h2>Fix first</h2>
+    <p class="muted intro">Ranked by the time each fix would save across the last <span id="fix-window">60</span> s of traffic.
+      Savings are estimates from what was measured.</p>
+    <ol class="fixes" id="fixes"></ol>
+  </section>
+
+  <section>
+    <h2>Workers</h2>
+    <div class="stats">
+      <span><span class="stat" id="w-count">–</span><span class="muted">workers</span></span>
+      <span><span class="stat" id="w-busy">–</span><span class="muted">busy</span></span>
+      <span><span class="stat" id="w-peak">–</span><span class="muted">most requests in flight at once</span></span>
+    </div>
+    <p class="advice" id="w-advice"></p>
+  </section>
+
+  <p class="intro muted">Each bar is 100% of a request's time, split by where it went. Hover a segment for milliseconds.
+    Grey lines under an endpoint: the query that cost it the most time and its slowest outside calls, per request.</p>
+
+  <ul class="legend" id="legend"></ul>
+
+  <section>
+    <h2>Endpoints, worst p95 first</h2>
+    <div class="scroll">
+      <table>
+        <thead><tr>
+          <th>Endpoint</th><th class="num">Requests</th><th class="num">p95</th>
+          <th>Where the time went (average)</th><th class="hide-sm">Breakdown</th><th class="num">Queries</th>
+        </tr></thead>
+        <tbody id="endpoints"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Recent requests, newest first</h2>
+    <div class="scroll">
+      <table>
+        <thead><tr>
+          <th>Endpoint</th><th class="num">Total</th>
+          <th>Where the time went</th><th class="hide-sm">Breakdown</th><th class="num">Queries</th>
+        </tr></thead>
+        <tbody id="recent"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+<div id="tip" role="tooltip"></div>
+
+<script>
+  // Fixed order: the same part always gets the same color.
+  const PARTS = [["queued", "--part-queued"], ["sql", "--part-sql"], ["off-cpu", "--part-offcpu"],
+                 ["cpu", "--part-cpu"], ["gc", "--part-gc"]];
+
+  // Endpoint names come from HTTP request lines, so they are untrusted: build the DOM with textContent only.
+  function el(tag, className, text) {
+    const e = document.createElement(tag);
+    if (className) e.className = className;
+    if (text !== undefined) e.textContent = text;
+    return e;
+  }
+  const fmt = (ms) => (ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : ms < 10 ? `${ms.toFixed(1)} ms` : `${Math.round(ms)} ms`);
+  const total = (ms) => PARTS.reduce((sum, [k]) => sum + ms[k], 0) || 1;
+
+  function shares(ms, gcOk) {
+    const whole = total(ms);
+    return PARTS.map(([k]) => [k, ms[k]])
+      .filter(([k, v]) => v / whole >= 0.05 && (gcOk || k !== "gc"))
+      .sort((a, b) => b[1] - a[1])
+      .map(([k, v]) => `${k} ${Math.round(100 * v / whole)}%`)
+      .join(" · ") || "—";
+  }
+
+  function bar(ms, gcOk) {
+    const whole = total(ms);
+    const b = el("div", "bar");
+    b.setAttribute("role", "img");
+    b.setAttribute("aria-label", shares(ms, gcOk));
+    for (const [k, color] of PARTS) {
+      if (ms[k] <= 0) continue;
+      const seg = el("span", "seg");
+      seg.style.flexGrow = ms[k] / whole;
+      seg.style.flexBasis = "0";
+      seg.style.background = `var(${color})`;
+      seg.dataset.tip = `${k} · ${fmt(ms[k])} · ${Math.round(100 * ms[k] / whole)}%`;
+      b.append(seg);
+    }
+    return b;
+  }
+
+  // "N+1" = one query shape repeated; "N+1?" = only the round-trip count to go on (no query text)
+  function queries(r) {
+    const td = el("td", "num", String(r.q));
+    if (r.n1) td.append(el("span", "badge", `⚠ ${r.n1}`));
+    return td;
+  }
+
+  const times = (x) => `${Math.round(x * 10) / 10}×`;
+
+  function endpoint(r) {
+    const td = el("td");
+    td.append(el("div", "endpoint", r.endpoint));
+    const lines = [];
+    const t = r.top_query;
+    if (t) lines.push(`↳ ${times(t.per_req)} · ${fmt(t.ms)}${t.dups >= 1 ? ` · ${times(t.dups)} repeats` : ""} · ${t.sql}`);
+    for (const c of r.calls) lines.push(`↳ ${c.peer} · ${times(c.per_req)} · ${fmt(c.ms)}`);
+    for (const c of r.connects) lines.push(`↳ connect ${c.peer} · ${times(c.per_req)} · ${fmt(c.ms)}${c.unanswered ? ` · ⚠ ${c.unanswered} unanswered` : ""}`);
+    for (const text of lines) {
+      const d = el("div", "detail", text);
+      d.title = text;  // full text when the line is cut off
+      td.append(d);
+    }
+    return td;
+  }
+
+  function row(cells) {
+    const tr = el("tr");
+    for (const c of cells) tr.append(c);
+    return tr;
+  }
+
+  function cell(className, child) {
+    const td = el("td", className);
+    td.append(child);
+    return td;
+  }
+
+  function fill(tbody, rows, colspan, message) {
+    tbody.replaceChildren(...(rows.length ? rows : [row([Object.assign(el("td", "empty", message), { colSpan: colspan })])]));
+  }
+
+  // what (query shape, endpoint) is untrusted text from the app: textContent only, like everywhere else
+  function fixes(list, count) {
+    const ol = document.getElementById("fixes");
+    if (!list.length) {
+      ol.replaceChildren(el("p", "empty", count ? "Nothing worth fixing: no N+1, repeated queries, queueing, hangs, reconnects, repeated calls or GC pauses."
+                                                : "Waiting for requests…"));
+      return;
+    }
+    ol.replaceChildren(...list.map((f) => {
+      const li = el("li");
+      const head = el("div");
+      // the request count says how much to trust it: one request can be a one-off
+      head.append(el("span", "saved", `~${fmt(f.saved_ms)}`),
+                  el("span", "muted", ` ${f.label} per request · ${f.reqs} request${f.reqs === 1 ? "" : "s"} · `),
+                  el("span", "endpoint", f.endpoint), el("span", "badge kind", `⚠ ${f.kind}`));
+      li.append(head, el("div", "what", f.what), el("div", "how", `→ ${f.fix}`));
+      return li;
+    }));
+  }
+
+  function setStatus(text, dot) {
+    const s = document.getElementById("status");
+    s.textContent = text;
+    s.style.setProperty("--dot", `var(${dot})`);
+  }
+
+  function render(d) {
+    document.getElementById("title").textContent = d.title;
+    document.title = `${d.title} · whyslow`;
+    document.getElementById("count").textContent = `${d.count} requests in the last ${d.window_s} s`;
+    setStatus(d.alive ? "live" : "bpftrace stopped", d.alive ? "--good" : "--critical");
+
+    document.getElementById("fix-window").textContent = d.window_s;
+    fixes(d.fixes, d.count);
+
+    const w = d.workers;
+    document.getElementById("w-count").textContent = w.workers;
+    document.getElementById("w-busy").textContent = `${w.busy_pct}%`;
+    document.getElementById("w-peak").textContent = w.peak;
+    const advice = document.getElementById("w-advice");
+    advice.textContent = `${w.level === "warn" ? "⚠" : "✓"} ${w.advice}`;
+    advice.className = `advice ${w.level}`;
+
+    const legend = PARTS.map(([k, color]) => {
+      const li = el("li");
+      const sw = el("span", "swatch");
+      sw.style.background = `var(${color})`;
+      li.append(sw, el("span", "", k === "gc" && !d.gc_ok ? "gc (n/a: no USDT probes)" : k));
+      return li;
+    });
+    document.getElementById("legend").replaceChildren(...legend);
+
+    fill(document.getElementById("endpoints"), d.rows.map((r) => row([
+      endpoint(r),
+      el("td", "num", String(r.reqs)),
+      el("td", "num", fmt(r.p95_ms)),
+      cell("barcell", bar(r.ms, d.gc_ok)),
+      el("td", "hide-sm nowrap", shares(r.ms, d.gc_ok)),
+      queries(r),
+    ])), 6, "Waiting for requests…");
+
+    fill(document.getElementById("recent"), d.recent.map((r) => row([
+      endpoint(r),
+      el("td", "num", fmt(r.total_ms)),
+      cell("barcell", bar(r.ms, d.gc_ok)),
+      el("td", "hide-sm nowrap", shares(r.ms, d.gc_ok)),
+      queries(r),
+    ])), 5, "Waiting for requests…");
+  }
+
+  const tip = document.getElementById("tip");
+  document.addEventListener("mouseover", (e) => {
+    const seg = e.target.closest(".seg");
+    if (!seg) { tip.style.display = "none"; return; }
+    tip.textContent = seg.dataset.tip;
+    tip.style.display = "block";
+  });
+  document.addEventListener("mousemove", (e) => {
+    tip.style.left = `${Math.min(e.clientX + 12, window.innerWidth - tip.offsetWidth - 8)}px`;
+    tip.style.top = `${e.clientY + 14}px`;
+  });
+
+  async function poll() {
+    try {
+      const res = await fetch("/data", { cache: "no-store" });
+      render(await res.json());
+    } catch {
+      setStatus("disconnected (is whyslow still running?)", "--critical");
+    }
+    setTimeout(poll, 2000);
+  }
+  poll();
+</script>
+</body>
+</html>
