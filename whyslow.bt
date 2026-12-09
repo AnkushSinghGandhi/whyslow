@@ -28,7 +28,8 @@ tracepoint:sock:inet_sock_set_state
     }
     // handshake over: answered (ESTABLISHED) or given up (anything else); skc_daddr is the first 4 bytes of the sock
     if (args->oldstate == 2 && @cts[(uint64)args->skaddr]) {
-        printf("C %d %lld %lld %lld %d\n", @ctid[(uint64)args->skaddr], *(uint32 *)args->skaddr,
+        printf("C %d %lld %lld %lld %lld %d\n", @ctid[(uint64)args->skaddr],
+               @cts[(uint64)args->skaddr] - @start[(uint64)@ctid[(uint64)args->skaddr]], *(uint32 *)args->skaddr,
                @cport[(uint64)args->skaddr], nsecs - @cts[(uint64)args->skaddr], args->newstate == 1);
         delete(@cpend[(uint64)@ctid[(uint64)args->skaddr]]);
         delete(@cts[(uint64)args->skaddr]);
@@ -98,7 +99,11 @@ usdt:PYTHON_BIN:python:gc__start
 usdt:PYTHON_BIN:python:gc__done
 /@gcts[(uint64)tid]/
 {
-    @gc[(uint64)tid] = @gc[(uint64)tid] + (nsecs - @gcts[(uint64)tid]);
+    $d = nsecs - @gcts[(uint64)tid];
+    @gc[(uint64)tid] = @gc[(uint64)tid] + $d;
+    if ($d >= 1000000) {
+        printf("G %d %lld %lld\n", tid, @gcts[(uint64)tid] - @start[(uint64)tid], $d);
+    }
     delete(@gcts[(uint64)tid]);
 }
 // GC-END
@@ -123,7 +128,8 @@ uretprobe:MYSQL_LIB:mysql_real_query
     if (@qlen[(uint64)tid] > 199) {
         $q = @qptr[(uint64)tid] + @qlen[(uint64)tid] - 199;
     }
-    printf("Q %d %lld %lld %s\n", tid, @qlen[(uint64)tid], nsecs - @qstart[(uint64)tid], str(uptr($q), 200));
+    printf("Q %d %lld %lld %lld %s\n", tid, @qstart[(uint64)tid] - @start[(uint64)tid], @qlen[(uint64)tid],
+           nsecs - @qstart[(uint64)tid], str(uptr($q), 200));
     // cleaned up here, not in tcp_close: these maps don't exist when whyslow.py drops this block
     delete(@qptr[(uint64)tid]);
     delete(@qlen[(uint64)tid]);
@@ -184,7 +190,8 @@ kretprobe:tcp_recvmsg
     }
     // one line per outside call; whyslow.py adds them up per address
     if (@oin[(uint64)tid]) {
-        printf("X %d %lld %lld %lld\n", tid, @oaddr[(uint64)tid], @oport[(uint64)tid], nsecs - @ots[(uint64)tid]);
+        printf("X %d %lld %lld %lld %lld\n", tid, @ots[(uint64)tid] - @start[(uint64)tid], @oaddr[(uint64)tid],
+               @oport[(uint64)tid], nsecs - @ots[(uint64)tid]);
         delete(@ots[(uint64)tid]);
         delete(@oin[(uint64)tid]);
     }
@@ -198,7 +205,8 @@ kprobe:tcp_close
     // from this probe, so the line is printed before the R line instead of after it
     if (@cpend[(uint64)tid]) {
         $c = (uint64)@cpend[(uint64)tid];
-        printf("C %d %lld %lld %lld 0\n", tid, *(uint32 *)$c, @cport[$c], nsecs - @cts[$c]);
+        printf("C %d %lld %lld %lld %lld 0\n", tid, @cts[$c] - @start[(uint64)tid], *(uint32 *)$c, @cport[$c],
+               nsecs - @cts[$c]);
         delete(@cts[$c]);
         delete(@ctid[$c]);
         delete(@cport[$c]);

@@ -8,6 +8,7 @@ import queue
 import re
 import shutil
 import socket
+import statistics
 import subprocess
 import sys
 import threading
@@ -30,11 +31,14 @@ KNOWN_PORTS = {80: "http", 443: "https", 3306: "mysql", 5432: "postgres", 6379: 
                5672: "rabbitmq", 9200: "elasticsearch", 27017: "mongodb"}
 
 MIN_REQS = 3  # a timing finding (GC) on fewer requests is likely a one-off, like a fresh worker's first request
+SPANS_MAX = 200  # shortcut: a request keeps its first 200 spans; spans live as long as the 60 s window, keep them only for the newest requests if memory bites at high traffic
+BASELINE_MIN = 5  # requests to an endpoint before "usually" means anything
 
 # queries: {query shape: [count, wait_ns, duplicates]} where a duplicate is the same query with the same values again;
-# calls: {peer: [count, wait_ns]}; connects: {peer: [count, wait_ns, unanswered]}; each None when the request had none
-Rec = collections.namedtuple("Rec", "method path run_ns queued_ns offcpu_ns gc_ns sql sql_ns queries calls connects",
-                             defaults=(None, None, None))
+# calls: {peer: [count, wait_ns]}; connects: {peer: [count, wait_ns, unanswered]}; each None when the request had none.
+# spans: tuple of (kind, off_ns, ns, label), kind in sql / call / connect / gc, or None.
+Rec = collections.namedtuple("Rec", "method path run_ns queued_ns offcpu_ns gc_ns sql sql_ns queries calls connects spans",
+                             defaults=(None, None, None, None))
 
 
 def parse_reqline(escaped: str) -> tuple:
@@ -95,6 +99,30 @@ def breakdown(run_ns, queued_ns, offcpu_ns, gc_ns, sql_ns) -> dict:
             "cpu": max(run_ns - waited - gc_ns, 0), "gc": gc_ns}
 
 
+def waterfall(r) -> list:
+    """Every query, outside call, connect and GC pause in the request, in order, with times measured from arrival."""
+    rows = []
+    if r.queued_ns > 0:
+        rows.append({"kind": "queued", "start_ms": 0.0, "ms": r.queued_ns / 1e6,
+                     "label": "waiting for a free worker"})
+    # a span's offset is from @start, so a request that waited is shifted by queued_ns; a missing @start gives
+    # garbage offsets, so drop any outside the request instead of drawing them
+    spans = sorted((s for s in (r.spans or ()) if 0 <= s[1] <= r.run_ns), key=lambda s: s[1])
+    covered = 0  # ns into the request up to which a span has already run
+    for kind, off, ns, label in spans:
+        gap = off - covered
+        if gap >= 1_000_000 and gap >= 0.05 * r.run_ns:
+            rows.append({"kind": "python", "start_ms": (r.queued_ns + covered) / 1e6, "ms": gap / 1e6,
+                         "label": "python (no query, call or GC)"})
+        rows.append({"kind": kind, "start_ms": (r.queued_ns + off) / 1e6, "ms": ns / 1e6, "label": label})
+        covered = max(covered, off + ns)
+    gap = r.run_ns - covered
+    if gap >= 1_000_000 and gap >= 0.05 * r.run_ns:
+        rows.append({"kind": "python", "start_ms": (r.queued_ns + covered) / 1e6, "ms": gap / 1e6,
+                     "label": "python (no query, call or GC)"})
+    return rows
+
+
 def format_line(method, path, run_ns, queued_ns, offcpu_ns, gc_ns, sql, sql_ns, gc_ok=True, queries=None, calls=None,
                 connects=None) -> str:
     def ms(x):
@@ -120,11 +148,12 @@ def format_line(method, path, run_ns, queued_ns, offcpu_ns, gc_ns, sql, sql_ns, 
 
 def records(lines, keep=None) -> Iterator[Rec]:
     """Join bpftrace's lines by tid into one Rec per request. U = request line, Q = one query (text + time),
-    X = one outside call, C = one connect (handshake time, answered or not), R = the request's numbers (it comes
-    last). keep, if given, collects every Rec (for --save)."""
+    X = one outside call, C = one connect (handshake time, answered or not), G = one GC pause ≥ 1 ms,
+    R = the request's numbers (it comes last). keep, if given, collects every Rec (for --save).
+    Every Q/X/C/G line starts with the offset from when the request was accepted, so they can be ordered."""
     # shortcut: bpftrace reads per-CPU buffers, so a Q/X printed microseconds before its R could arrive after it
     # and count toward that worker's next request; libbpf's ring buffer (one ordered buffer) fixes it in the rewrite
-    reqs, queries, calls, connects = {}, {}, {}, {}
+    reqs, queries, calls, connects, spans = {}, {}, {}, {}, {}
     for raw in lines:
         line = raw.strip()
         if line.startswith("U "):
@@ -133,38 +162,61 @@ def records(lines, keep=None) -> Iterator[Rec]:
                 continue
             reqs[parts[1]] = parse_reqline(parts[2])
         elif line.startswith("Q "):
-            parts = line.split(" ", 4)
-            if len(parts) < 5 or not (parts[2].isdigit() and parts[3].isdigit()):
-                continue
-            q = queries.setdefault(parts[1], {}).setdefault(sql_shape(parts[4], int(parts[2])), [0, 0, set()])
-            q[0] += 1
-            q[1] += int(parts[3])
-            # only a hash of the raw text (values included) is kept, never the text, to tell repeats from N+1
-            # shortcut: a long query is compared by its last 199 bytes, so differences before that look like repeats
-            q[2].add(hash(parts[4]))
-        elif line.startswith("X "):
-            parts = line.split()
-            if len(parts) != 5:
+            parts = line.split(" ", 5)
+            if len(parts) < 6:
                 continue
             try:
-                addr, port, ns = (int(x) for x in parts[2:])
+                off, length, ns = int(parts[2]), int(parts[3]), int(parts[4])
             except ValueError:
                 continue
-            c = calls.setdefault(parts[1], {}).setdefault(peer(addr, port), [0, 0])
-            c[0] += 1
-            c[1] += ns
-        elif line.startswith("C "):
+            shape = sql_shape(parts[5], length)
+            q = queries.setdefault(parts[1], {}).setdefault(shape, [0, 0, set()])
+            q[0] += 1
+            q[1] += ns
+            # only a hash of the raw text (values included) is kept, never the text, to tell repeats from N+1
+            # shortcut: a long query is compared by its last 199 bytes, so differences before that look like repeats
+            q[2].add(hash(parts[5]))
+            if len(spans.setdefault(parts[1], [])) < SPANS_MAX:
+                spans[parts[1]].append(("sql", off, ns, shape))
+        elif line.startswith("X "):
             parts = line.split()
             if len(parts) != 6:
                 continue
             try:
-                addr, port, ns, answered = (int(x) for x in parts[2:])
+                off, addr, port, ns = (int(x) for x in parts[2:])
             except ValueError:
                 continue
-            c = connects.setdefault(parts[1], {}).setdefault(peer(addr, port), [0, 0, 0])
+            name = peer(addr, port)
+            c = calls.setdefault(parts[1], {}).setdefault(name, [0, 0])
+            c[0] += 1
+            c[1] += ns
+            if len(spans.setdefault(parts[1], [])) < SPANS_MAX:
+                spans[parts[1]].append(("call", off, ns, name))
+        elif line.startswith("C "):
+            parts = line.split()
+            if len(parts) != 7:
+                continue
+            try:
+                off, addr, port, ns, answered = (int(x) for x in parts[2:])
+            except ValueError:
+                continue
+            name = peer(addr, port)
+            c = connects.setdefault(parts[1], {}).setdefault(name, [0, 0, 0])
             c[0] += 1
             c[1] += ns
             c[2] += not answered
+            if len(spans.setdefault(parts[1], [])) < SPANS_MAX:
+                spans[parts[1]].append(("connect", off, ns, name + ("" if answered else " (never answered)")))
+        elif line.startswith("G "):
+            parts = line.split()
+            if len(parts) != 4:
+                continue
+            try:
+                off, ns = int(parts[2]), int(parts[3])
+            except ValueError:
+                continue
+            if len(spans.setdefault(parts[1], [])) < SPANS_MAX:
+                spans[parts[1]].append(("gc", off, ns, "garbage collection"))
         elif line.startswith("R "):
             parts = line.split()
             if len(parts) != 8:
@@ -175,9 +227,10 @@ def records(lines, keep=None) -> Iterator[Rec]:
                 continue
             tid = parts[1]
             qs = {shape: [k, ns, k - len(seen)] for shape, (k, ns, seen) in queries.pop(tid, {}).items()}
-            rec = Rec(*reqs.pop(tid, ("?", "?")), *nums, qs or None, calls.pop(tid, None), connects.pop(tid, None))
+            rec = Rec(*reqs.pop(tid, ("?", "?")), *nums, qs or None, calls.pop(tid, None), connects.pop(tid, None),
+                      tuple(spans.pop(tid, ())) or None)
             if keep is not None and len(keep) < KEEP_MAX:
-                keep.append(rec)
+                keep.append(rec._replace(spans=None))  # --save never needs spans
             yield rec
 
 
@@ -197,6 +250,47 @@ def by_route(recs) -> dict:
     for r in recs:
         groups.setdefault(f"{r.method} {route(r.path)}", []).append(r)
     return groups
+
+
+def baselines(recs) -> dict:
+    """The usual request per endpoint: median total, median time per part and median query time, once there are
+    enough requests to call it usual."""
+    base = {}
+    for name, rs in by_route(recs).items():
+        if len(rs) < BASELINE_MIN:
+            continue
+        parts = [breakdown(r.run_ns, r.queued_ns, r.offcpu_ns, r.gc_ns, r.sql_ns) for r in rs]
+        base[name] = {
+            "total_ns": statistics.median(r.queued_ns + r.run_ns for r in rs),
+            "parts": {part: statistics.median(p[part] for p in parts) for part in parts[0]},
+            "sql": statistics.median(r.sql for r in rs),
+        }
+    return base
+
+
+def explain(r, base: dict) -> str:
+    """One line comparing this request with its endpoint's usual request; "" when it isn't unusually slow."""
+    usual = base.get(f"{r.method} {route(r.path)}")
+    if not usual:
+        return ""
+    total = r.queued_ns + r.run_ns
+    excess = total - usual["total_ns"]
+    if total < 2 * usual["total_ns"] or excess < 50_000_000:
+        return ""
+    p = breakdown(r.run_ns, r.queued_ns, r.offcpu_ns, r.gc_ns, r.sql_ns)
+    labels = {"queued": "waiting for a worker", "sql": "in sql", "off-cpu": "waiting off-cpu (calls, sleep, disk)",
+              "cpu": "on cpu", "gc": "in gc"}
+    grown = sorted(((p[part] - usual["parts"][part], part) for part in p if p[part] - usual["parts"][part] >= 0.1 * excess),
+                   key=lambda x: -x[0])[:3]
+    bits = []
+    for grew, part in grown:
+        bit = f"+{fmt_ms(grew / 1e6)} {labels[part]}"
+        if part == "sql":
+            more = round(r.sql - usual["sql"])
+            if more >= 1:
+                bit += f" ({more} more queries)"
+        bits.append(bit)
+    return f"{fmt_ms(total / 1e6)}, usually {fmt_ms(usual['total_ns'] / 1e6)}: " + ", ".join(bits)
 
 
 def merge(recs):
@@ -246,10 +340,11 @@ def summarize(recs) -> list:
     return sorted(rows, key=lambda r: -r["p95_ms"])
 
 
-def request_row(r) -> dict:
+def request_row(r, base=None) -> dict:
     p = breakdown(r.run_ns, r.queued_ns, r.offcpu_ns, r.gc_ns, r.sql_ns)
     return {"endpoint": f"{r.method} {route(r.path)}", "total_ms": (r.queued_ns + r.run_ns) / 1e6,
-            "ms": {k: v / 1e6 for k, v in p.items()}, **details([r])}
+            "ms": {k: v / 1e6 for k, v in p.items()}, **details([r]),
+            "why": explain(r, base or {}), "waterfall": waterfall(r), "capped": len(r.spans or ()) >= SPANS_MAX}
 
 
 def insights(recs, sat=None, limit=5) -> list:
@@ -263,6 +358,10 @@ def insights(recs, sat=None, limit=5) -> list:
             found.append({"kind": kind, "endpoint": endpoint, "saved_ms": saved_ms, "reqs": reqs, "label": label,
                           "total_ms": saved_ms * reqs, "what": what, "fix": fix})
 
+    # the fastest query is about one network round trip, so anything much slower is the database doing real work
+    # shortcut: one baseline for every database; a far-away replica next to a local DB would look slow, key it by host then
+    rtt = min((ns / k / 1e6 for r in recs for k, ns, _ in (r.queries or {}).values()), default=None)
+
     for name, rs in by_route(recs).items():
         n = len(rs)
         queries, calls, connects = merge(rs)
@@ -270,8 +369,14 @@ def insights(recs, sat=None, limit=5) -> list:
             each = ns / k / 1e6
             distinct = (k - dups) / n
             if distinct >= N1_REPEAT:  # one query per item: batching makes it about one query
-                add("N+1", name, (distinct - 1) * each, n, f"{times(distinct)} {shape} ({fmt_ms(each)} each)",
+                tail = ", mostly round trip)" if rtt and each <= 2 * rtt else ")"
+                add("N+1", name, (distinct - 1) * each, n, f"{times(distinct)} {shape} ({fmt_ms(each)} each{tail}",
                     "batch it: select_related / prefetch_related, or one query with __in")
+            if rtt and each >= 50 and each >= 10 * rtt:
+                add("slow query", name, (each - rtt) * k / n, n,
+                    f"{shape} took {fmt_ms(each)} each, {round(each / rtt)}× the fastest query ({fmt_ms(rtt)})",
+                    "the database is doing the work, not the network: run EXPLAIN on it and look for a full scan "
+                    "or a missing index")
             if dups / n >= 1:
                 add("duplicate", name, dups / n * each, n, f"{times(dups / n)} the same query again: {shape}",
                     "same query, same values: run it once and reuse the result")
@@ -435,10 +540,11 @@ def make_server(lines, header, gc_ok, port, workers=1, keep=None, worker_pids=()
                     items = list(window)
                 recs = [r for _, r in items]
                 sat = saturation(items, workers, started, memory(worker_pids))
+                base = baselines(recs)
                 body = json.dumps({
                     "title": header, "alive": reader.is_alive(), "gc_ok": gc_ok, "window_s": WINDOW_S,
                     "count": len(recs), "workers": sat, "fixes": insights(recs, sat), "rows": summarize(recs),
-                    "recent": [request_row(r) for r in reversed(recs[-20:])],
+                    "recent": [request_row(r, base) for r in reversed(recs[-20:])],
                 }).encode()
                 ctype = "application/json"
             else:

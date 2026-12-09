@@ -125,7 +125,31 @@
   @media (max-width: 640px) {
     .hide-sm { display: none; }
     .detail { max-width: 150px; }
+    .wf li { grid-template-columns: 1fr auto; grid-template-areas: "label time" "track track"; }
+    .wf-label { grid-area: label; }
+    .wf-time { grid-area: time; }
+    .track { grid-area: track; }
   }
+
+  .pick { cursor: pointer; }
+  .pick:hover, .pick:focus-visible { background: var(--surface-0); }
+  .pick:focus-visible { outline: 2px solid var(--part-queued); outline-offset: -2px; }
+  .why { font-size: 12px; margin-top: 2px; }
+
+  .wf { list-style: none; margin: 0; padding: 0; }
+  .wf li {
+    /* fixed time column: every row's track gets the same width, so the bars share one time axis */
+    display: grid; grid-template-columns: minmax(0, 1.4fr) 2fr 136px; align-items: center;
+    gap: 10px; padding: 4px 0; border-top: 1px solid var(--border);
+  }
+  .wf li:first-child { border-top: 0; }
+  .wf-label {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+  }
+  .track { position: relative; height: 12px; background: var(--surface-0); border-radius: 3px; overflow: hidden; }
+  .wf-bar { position: absolute; top: 0; bottom: 0; min-width: 2px; border-radius: 3px; background: var(--part-cpu); }
+  .wf-time { white-space: nowrap; font-variant-numeric: tabular-nums; font-size: 12px; color: var(--text-secondary); }
 </style>
 </head>
 <body>
@@ -172,6 +196,7 @@
 
   <section>
     <h2>Recent requests, newest first</h2>
+    <p class="muted intro">Click a request to see every query, call and pause in order.</p>
     <div class="scroll">
       <table>
         <thead><tr>
@@ -181,6 +206,12 @@
         <tbody id="recent"></tbody>
       </table>
     </div>
+  </section>
+
+  <section id="trace" hidden>
+    <h2>Request waterfall</h2>
+    <p id="trace-title" class="muted"></p>
+    <ol id="trace-rows" class="wf"></ol>
   </section>
 </main>
 <div id="tip" role="tooltip"></div>
@@ -248,6 +279,7 @@
       d.title = text;  // full text when the line is cut off
       td.append(d);
     }
+    if (r.why) td.append(el("div", "why", "⚠ " + r.why));
     return td;
   }
 
@@ -265,6 +297,36 @@
 
   function fill(tbody, rows, colspan, message) {
     tbody.replaceChildren(...(rows.length ? rows : [row([Object.assign(el("td", "empty", message), { colSpan: colspan })])]));
+  }
+
+  const TRACE_COLORS = { queued: "--part-queued", sql: "--part-sql", call: "--part-offcpu",
+                         connect: "--part-offcpu", gc: "--part-gc", python: "--part-cpu" };
+
+  // Render one request's waterfall into its own section, once: the 2 s poll only redraws the tables, never this.
+  function showTrace(r) {
+    const totalMs = r.total_ms || 1;
+    let text = `${r.endpoint} · ${fmt(r.total_ms)}`;
+    if (r.why) text += ` · ${r.why}`;
+    if (r.capped) text += " (first 200 spans shown)";
+    document.getElementById("trace-title").textContent = text;
+    const rows = (r.waterfall || []).map((w) => {
+      const li = el("li");
+      const labelText = `${w.kind} · ${w.label}`;
+      const label = el("span", "wf-label", labelText);
+      label.title = labelText;  // full text when the line is cut off
+      const track = el("span", "track");
+      const bar = el("span", "wf-bar");
+      bar.style.left = `${Math.max(0, Math.min(100, 100 * w.start_ms / totalMs))}%`;
+      bar.style.width = `${Math.max(0, 100 * w.ms / totalMs)}%`;
+      bar.style.background = `var(${TRACE_COLORS[w.kind] || "--part-cpu"})`;
+      track.append(bar);
+      li.append(label, track, el("span", "wf-time", `+${fmt(w.start_ms)} · ${fmt(w.ms)}`));
+      return li;
+    });
+    document.getElementById("trace-rows").replaceChildren(...rows);
+    const section = document.getElementById("trace");
+    section.hidden = false;
+    section.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
   // what (query shape, endpoint) is untrusted text from the app: textContent only, like everywhere else
@@ -328,13 +390,26 @@
       queries(r),
     ])), 6, "Waiting for requests…");
 
-    fill(document.getElementById("recent"), d.recent.map((r) => row([
-      endpoint(r),
-      el("td", "num", fmt(r.total_ms)),
-      cell("barcell", bar(r.ms, d.gc_ok)),
-      el("td", "hide-sm nowrap", shares(r.ms, d.gc_ok)),
-      queries(r),
-    ])), 5, "Waiting for requests…");
+    fill(document.getElementById("recent"), d.recent.map((r) => {
+      const tr = row([
+        endpoint(r),
+        el("td", "num", fmt(r.total_ms)),
+        cell("barcell", bar(r.ms, d.gc_ok)),
+        el("td", "hide-sm nowrap", shares(r.ms, d.gc_ok)),
+        queries(r),
+      ]);
+      tr.tabIndex = 0;
+      tr.className = "pick";
+      const open = () => showTrace(r);
+      tr.addEventListener("click", open);
+      tr.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          open();
+        }
+      });
+      return tr;
+    }), 5, "Waiting for requests…");
   }
 
   const tip = document.getElementById("tip");

@@ -125,8 +125,8 @@ class TestWhyslow(unittest.TestCase):
     def test_queries_and_calls_join_their_request(self):
         lo = int.from_bytes(bytes([127, 0, 0, 1]), "little")
         lines = [r"U 5 GET /n1/ HTTP/1.1"]
-        lines += [f"Q 5 8 100000 SELECT {i}" for i in range(30)] + ["Q 5 22 50000 SELECT `x` FROM `y`"]
-        lines += [f"X 5 {lo} 8001 300000000", f"X 5 {lo} 8001 100000000", "R 5 500000000 0 450000000 0 31 2000000"]
+        lines += [f"Q 5 {i * 1000000} 8 100000 SELECT {i}" for i in range(30)] + ["Q 5 22000000 22 50000 SELECT `x` FROM `y`"]
+        lines += [f"X 5 50000000 {lo} 8001 300000000", f"X 5 60000000 {lo} 8001 100000000", "R 5 500000000 0 450000000 0 31 2000000"]
         lines += [r"U 5 GET /fast/ HTTP/1.1", "R 5 1000000 0 0 0 0 0"]  # same worker, next request: starts clean
         recs = list(whyslow.records(lines))
         self.assertEqual(recs[0].queries, {"SELECT ?": [30, 3000000, 0], "SELECT … FROM y": [1, 50000, 0]})
@@ -142,7 +142,7 @@ class TestWhyslow(unittest.TestCase):
         # the cnext pattern: exists() twice and then first(), with the same values, for every article
         lines = []
         for article in range(10):
-            lines += [f"Q 9 60 77000000 SELECT 1 FROM `m` WHERE (`m`.`article_id` = {article} AND `k`.`entity_id` = 17) LIMIT 1"] * 3
+            lines += [f"Q 9 0 60 77000000 SELECT 1 FROM `m` WHERE (`m`.`article_id` = {article} AND `k`.`entity_id` = 17) LIMIT 1"] * 3
         lines.append("R 9 2400000000 0 2300000000 0 30 2310000000")
         (rec,) = whyslow.records(lines)
         self.assertEqual(rec.queries, {"SELECT … FROM m WHERE (m.article_id = ? AND k.entity_id = ?) LIMIT ?": [30, 2310000000, 20]})
@@ -171,10 +171,12 @@ class TestWhyslow(unittest.TestCase):
     def test_connect_that_never_answers_is_a_hang(self):
         # the dogfood case: staging DB unreachable, gunicorn kills the worker at 120 s, still waiting on connect
         db = int.from_bytes(bytes([10, 0, 0, 9]), "little")
-        lines = [r"U 3 GET /api/1/locations/ HTTP/1.1", f"C 3 {db} 3306 121000000000 0",
+        lines = [r"U 3 GET /api/1/locations/ HTTP/1.1", f"C 3 100000 {db} 3306 121000000000 0",
                  "R 3 121400000000 0 121300000000 0 0 0"]
         (rec,) = whyslow.records(lines)
         self.assertEqual(rec.connects, {"mysql 10.0.0.9:3306": [1, 121000000000, 1]})
+        self.assertEqual([(w["kind"], w["label"]) for w in whyslow.waterfall(rec)],
+                         [("connect", "mysql 10.0.0.9:3306 (never answered)")])
         (fix,) = whyslow.insights([rec])
         self.assertEqual((fix["kind"], fix["label"]), ("hang", "lost"))
         self.assertIn("1 of 1 never answered", fix["what"])
@@ -188,7 +190,7 @@ class TestWhyslow(unittest.TestCase):
         ms = 1000000
         lines = []
         for _ in range(4):  # CONN_MAX_AGE=0: Django connects to the DB again on every request
-            lines += [r"U 4 GET /x/ HTTP/1.1", f"C 4 0 3306 {80 * ms} 1", f"R 4 {200 * ms} 0 {150 * ms} 0 3 {100 * ms}"]
+            lines += [r"U 4 GET /x/ HTTP/1.1", f"C 4 0 0 3306 {80 * ms} 1", f"R 4 {200 * ms} 0 {150 * ms} 0 3 {100 * ms}"]
         recs = list(whyslow.records(lines))
         (fix,) = whyslow.insights(recs)
         self.assertEqual(fix["kind"], "reconnect")
@@ -274,7 +276,7 @@ class TestWhyslow(unittest.TestCase):
         self.assertIn("(gc n/a)", out)
 
     def test_web_dashboard_serves_page_and_data(self):
-        lines = [r"U 1 GET /orders/7/?token=secret HTTP/1.1", "Q 1 50 900000 SELECT `o`.`id` FROM `o` WHERE `o`.`t` = 'secret'",
+        lines = [r"U 1 GET /orders/7/?token=secret HTTP/1.1", "Q 1 1000000 50 900000 SELECT `o`.`id` FROM `o` WHERE `o`.`t` = 'secret'",
                  "R 1 300000000 400000000 280000000 0 37 250000000"]
         server = whyslow.make_server(iter(lines), "hdr", True, 0)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -290,6 +292,8 @@ class TestWhyslow(unittest.TestCase):
             self.assertEqual(data["rows"][0]["q"], 37)
             self.assertEqual(data["recent"][0]["total_ms"], 700)
             self.assertEqual(data["rows"][0]["top_query"]["sql"], "SELECT … FROM o WHERE o.t = ?")
+            self.assertEqual(data["recent"][0]["why"], "")
+            self.assertIn("SELECT … FROM o WHERE o.t = ?", [w["label"] for w in data["recent"][0]["waterfall"]])
             self.assertEqual(data["workers"]["workers"], 1)
             self.assertNotIn("secret", json.dumps(data))  # URL query strings and SQL values never reach the page
             self.assertIn(b"<title>whyslow</title>", get(base + "/").read())
@@ -301,6 +305,50 @@ class TestWhyslow(unittest.TestCase):
 
     def test_python_binaries_includes_own_interpreter(self):
         self.assertIn(os.path.realpath(sys.executable), whyslow.python_binaries(os.getpid()))
+
+    def test_waterfall_in_time_order_with_python_gaps(self):
+        lo = int.from_bytes(bytes([127, 0, 0, 1]), "little")
+        lines = [r"U 7 GET /w/ HTTP/1.1", "Q 7 10000000 8 20000000 SELECT 1", f"X 7 40000000 {lo} 8001 30000000",
+                 "G 7 72000000 5000000", "Q 7 999000000000 8 1000000 SELECT 2",  # offset past the end: not drawn
+                 "R 7 100000000 50000000 60000000 5000000 2 21000000"]
+        (rec,) = whyslow.records(lines)
+        self.assertEqual(rec.queries["SELECT ?"][0], 2)
+        rows = whyslow.waterfall(rec)
+        self.assertEqual([(w["kind"], w["start_ms"], w["ms"]) for w in rows],
+                         [("queued", 0.0, 50.0), ("python", 50.0, 10.0), ("sql", 60.0, 20.0), ("python", 80.0, 10.0),
+                          ("call", 90.0, 30.0), ("gc", 122.0, 5.0), ("python", 127.0, 23.0)])
+        self.assertEqual((rows[2]["label"], rows[4]["label"]), ("SELECT ?", "127.0.0.1:8001"))
+
+    def test_spans_are_capped_and_not_kept_for_save(self):
+        lines = [f"Q 8 {i} 8 1000 SELECT {i}" for i in range(250)] + ["R 8 1000000000 0 0 0 250 250000"]
+        keep = []
+        (rec,) = whyslow.records(lines, keep)
+        self.assertEqual(len(rec.spans), whyslow.SPANS_MAX)
+        self.assertTrue(whyslow.request_row(rec)["capped"])
+        self.assertIsNone(keep[0].spans)
+
+    def test_explain_slow_request_against_usual(self):
+        ms = 1000000
+        usual = [whyslow.Rec("GET", "/x/", 300 * ms, 0, 250 * ms, 0, 2, 250 * ms)] * 5
+        slow = whyslow.Rec("GET", "/x/", 1200 * ms, 3000 * ms, 1150 * ms, 0, 14, 1150 * ms)
+        base = whyslow.baselines(usual + [slow])
+        self.assertEqual(whyslow.explain(slow, base),
+                         "4.2 s, usually 300 ms: +3.0 s waiting for a worker, +900 ms in sql (12 more queries)")
+        self.assertEqual(whyslow.explain(usual[0], base), "")
+        self.assertEqual(whyslow.explain(slow, whyslow.baselines(usual[:3] + [slow])), "")  # too few to know "usual"
+
+    def test_slow_query_vs_round_trips(self):
+        ms = 1000000
+        q = {"SELECT ?": [30, 3 * ms, 0], "SELECT SLEEP(?)": [1, 500 * ms, 0]}
+        found = {f["kind"]: f for f in whyslow.insights([whyslow.Rec("GET", "/slowq/", 600 * ms, 0, 550 * ms, 0, 31, 503 * ms, q)] * 3)}
+        self.assertTrue(found["slow query"]["what"].startswith("SELECT SLEEP(?) took 500 ms each, 5000× the fastest query"))
+        self.assertIn("EXPLAIN", found["slow query"]["fix"])
+        self.assertAlmostEqual(found["slow query"]["saved_ms"], 499.9)
+        self.assertTrue(found["N+1"]["what"].endswith("mostly round trip)"))
+        # every query equally slow (a far-away DB): that's round trips, not a slow query
+        same = {"SELECT … FROM m WHERE m.id = ?": [30, 30 * 77 * ms, 0]}
+        kinds = [f["kind"] for f in whyslow.insights([whyslow.Rec("GET", "/m/", 2400 * ms, 0, 2300 * ms, 0, 30, 2310 * ms, same)] * 3)]
+        self.assertNotIn("slow query", kinds)
 
 
 if __name__ == "__main__":

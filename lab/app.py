@@ -48,6 +48,13 @@ def n1(request):
     return HttpResponse("ok")
 
 
+def slowq(request):
+    with connection.cursor() as c:
+        c.execute("SELECT SLEEP(0.5)")
+        c.fetchone()
+    return HttpResponse("ok")
+
+
 def gc_view(request):
     gc.collect()
     return HttpResponse("ok")
@@ -74,6 +81,7 @@ urlpatterns = [
     path("fast/", fast),
     path("slow/", slow),
     path("n1/", n1),
+    path("slowq/", slowq),
     path("gc/", gc_view),
     path("api/", api),
     path("hang/", hang),
