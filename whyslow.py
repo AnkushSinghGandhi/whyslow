@@ -37,8 +37,9 @@ FRAMES = 24  # Python frames read per query; Django's ORM alone is ~12 deep, the
 
 # queries: {query shape: [count, wait_ns, duplicates]} where a duplicate is the same query with the same values again;
 # calls: {peer: [count, wait_ns]}; connects: {peer: [count, wait_ns, unanswered]}; each None when the request had none.
-# spans: tuple of (kind, off_ns, ns, label), kind in sql / call / connect / gc, or None.
-# sites: {query shape: "file:line function"}, the app code that sent its first query of that shape, or None.
+# spans: tuple of (kind, off_ns, ns, label, site), kind in sql / call / connect / gc, site = the app code that sent
+# that one query ("file:line function", or None), or None.
+# sites: {query shape: "file:line function"}, the app code that sends that shape (up to 3 callers joined by " + "), or None.
 Rec = collections.namedtuple("Rec", "method path run_ns queued_ns offcpu_ns gc_ns sql sql_ns queries calls connects spans sites",
                              defaults=(None, None, None, None, None))
 
@@ -111,14 +112,14 @@ def waterfall(r) -> list:
     # garbage offsets, so drop any outside the request instead of drawing them
     spans = sorted((s for s in (r.spans or ()) if 0 <= s[1] <= r.run_ns), key=lambda s: s[1])
     covered = 0  # ns into the request up to which a span has already run
-    for kind, off, ns, label in spans:
+    for kind, off, ns, label, where in spans:
         gap = off - covered
         if gap >= 1_000_000 and gap >= 0.05 * r.run_ns:
             rows.append({"kind": "python", "start_ms": (r.queued_ns + covered) / 1e6, "ms": gap / 1e6,
                          "label": "python (no query, call or GC)"})
         rows.append({"kind": kind, "start_ms": (r.queued_ns + off) / 1e6, "ms": ns / 1e6, "label": label})
-        if kind == "sql" and r.sites and label in r.sites:
-            rows[-1]["site"] = r.sites[label]  # shortcut: where the first query of this shape came from
+        if where:
+            rows[-1]["site"] = where
         covered = max(covered, off + ns)
     gap = r.run_ns - covered
     if gap >= 1_000_000 and gap >= 0.05 * r.run_ns:
@@ -160,7 +161,7 @@ def records(lines, keep=None, site_of=None) -> Iterator[Rec]:
     # and count toward that worker's next request; libbpf's ring buffer (one ordered buffer) fixes it in the rewrite
     reqs, queries, calls, connects, spans = {}, {}, {}, {}, {}
     # an F line and its Q line share tid and offset; they can arrive in either order, so they're matched at R
-    stacks, firsts = {}, {}
+    stacks, qoffs = {}, {}
     for raw in lines:
         line = raw.strip()
         if line.startswith("U "):
@@ -183,7 +184,8 @@ def records(lines, keep=None, site_of=None) -> Iterator[Rec]:
             # only a hash of the raw text (values included) is kept, never the text, to tell repeats from N+1
             # shortcut: a long query is compared by its last 199 bytes, so differences before that look like repeats
             q[2].add(hash(parts[5]))
-            firsts.setdefault(parts[1], {}).setdefault(shape, off)
+            if len(qoffs.setdefault(parts[1], [])) < 10 * SPANS_MAX:  # past that, the query count is the finding
+                qoffs[parts[1]].append((off, shape))
             if len(spans.setdefault(parts[1], [])) < SPANS_MAX:
                 spans[parts[1]].append(("sql", off, ns, shape))
         elif line.startswith("F "):
@@ -243,13 +245,18 @@ def records(lines, keep=None, site_of=None) -> Iterator[Rec]:
                 continue
             tid = parts[1]
             qs = {shape: [k, ns, k - len(seen)] for shape, (k, ns, seen) in queries.pop(tid, {}).items()}
-            stack, sites = stacks.pop(tid, {}), {}
-            for shape, off in firsts.pop(tid, {}).items():
+            # every query gets its own caller: one shape can come from several places (get_category and
+            # get_category_name both run the same query); site_of caches by code object, so this stays cheap
+            stack, called, sites = stacks.pop(tid, {}), {}, {}
+            for off, shape in qoffs.pop(tid, ()):
                 site = site_of(int(tid), stack[off]) if site_of and off in stack else None
                 if site:
-                    sites[shape] = site
+                    called[off] = site
+                    if site not in sites.setdefault(shape, []) and len(sites[shape]) < 3:
+                        sites[shape].append(site)
+            named = tuple(s + (called.get(s[1]) if s[0] == "sql" else None,) for s in spans.pop(tid, ()))
             rec = Rec(*reqs.pop(tid, ("?", "?")), *nums, qs or None, calls.pop(tid, None), connects.pop(tid, None),
-                      tuple(spans.pop(tid, ())) or None, sites or None)
+                      named or None, {shape: " + ".join(found) for shape, found in sites.items()} or None)
             if keep is not None and len(keep) < KEEP_MAX:
                 keep.append(rec._replace(spans=None))  # --save never needs spans
             yield rec

@@ -120,13 +120,17 @@ class TestWhyslow(unittest.TestCase):
         names = {11: "app.py:43 n1", 33: "views.py:9 other"}
         lines = [r"U 5 GET /n1/ HTTP/1.1", "F 5 1000 11 99 0"]
         lines += [f"Q 5 {1000 + i} 8 2000000 SELECT {i}" for i in range(6)]
-        lines += ["Q 5 2000 22 50000 SELECT `x` FROM `y`", "F 5 2000 33 0", "F 5 3000 44 0", "R 5 50000000 0 0 0 7 12050000"]
+        lines += ["F 5 1001 33 0",  # the same shape from a second caller (like get_category and get_category_name)
+                  "Q 5 2000 22 50000 SELECT `x` FROM `y`", "F 5 2000 33 0", "F 5 3000 44 0", "R 5 50000000 0 0 0 7 12050000"]
         (rec,) = whyslow.records(lines, site_of=lambda pid, codes: names.get(codes[0]))
-        self.assertEqual(rec.sites, {"SELECT ?": "app.py:43 n1", "SELECT … FROM y": "views.py:9 other"})
-        self.assertEqual(whyslow.details([rec])["top_query"]["site"], "app.py:43 n1")
+        both = "app.py:43 n1 + views.py:9 other"
+        self.assertEqual(rec.sites, {"SELECT ?": both, "SELECT … FROM y": "views.py:9 other"})
+        self.assertEqual(whyslow.details([rec])["top_query"]["site"], both)
         n1 = next(f for f in whyslow.insights([rec]) if f["kind"] == "N+1")
-        self.assertTrue(n1["what"].endswith("· in app.py:43 n1"))
-        self.assertEqual([w.get("site") for w in whyslow.waterfall(rec) if w["kind"] == "sql"][:2], ["app.py:43 n1"] * 2)
+        self.assertTrue(n1["what"].endswith(f"· in {both}"))
+        # each query in the waterfall names its own caller; one without an F line names none
+        self.assertEqual([w.get("site") for w in whyslow.waterfall(rec) if w["kind"] == "sql"][:3],
+                         ["app.py:43 n1", "views.py:9 other", None])
         self.assertIsNone(next(whyslow.records(lines)).sites)  # no resolver (not root, old Python): no sites, no harm
 
     @unittest.skipUnless((3, 9) <= sys.version_info[:2] <= (3, 10), "call sites support CPython 3.9 and 3.10")
