@@ -1,3 +1,4 @@
+import ctypes
 import importlib.util
 import json
 import os
@@ -96,6 +97,60 @@ class TestWhyslow(unittest.TestCase):
             self.assertNotIn("MYSQL_LIB", prog)
         self.assertNotIn("uprobe:", without_gc)
 
+    def test_fill_script_call_sites(self):
+        with open(os.path.join(os.path.dirname(__file__), "whyslow.bt")) as f:
+            template = f.read()
+        lib = "/usr/lib/libmysqlclient.so.21"
+        found = {"rt": 1000, "rt_interp_head": 32, "rt_main_thread": 72, "is_tstate_head": 8, "ts_thread_id": 176,
+                 "ts_next": 8, "ts_frame": 24, "f_code": 32, "f_back": 24}
+        on = whyslow.fill_script(template, None, lib, found)
+        self.assertIn('printf("F %d %lld' + " %lld" * whyslow.FRAMES + '\\n"', on)
+        self.assertIn(f"$c{whyslow.FRAMES - 1} = *(uint64 *)($f + 32)", on)
+        # no offsets, or no query probe to hang the walk on: the walk is gone, and nothing is left unfilled
+        for prog in (on, whyslow.fill_script(template, None, lib), whyslow.fill_script(template, None, None, found)):
+            for placeholder in ("RT_ADDR", "RT_INTERP_HEAD", "RT_MAIN_THREAD", "IS_TSTATE_HEAD", "TS_THREAD_ID",
+                                "TS_NEXT", "TS_FRAME", "FRAME_WALK", "FRAME_FMT", "FRAME_ARGS"):
+                self.assertNotIn(placeholder, prog)
+        for prog in (whyslow.fill_script(template, None, lib), whyslow.fill_script(template, None, None, found)):
+            self.assertNotIn("F %d", prog)
+            self.assertNotIn("CALLSITE", prog)
+
+    def test_call_sites_join_their_query_in_any_order(self):
+        # F (the Python stack) is printed when a query starts, Q when it returns: they can arrive either way round
+        names = {11: "app.py:43 n1", 33: "views.py:9 other"}
+        lines = [r"U 5 GET /n1/ HTTP/1.1", "F 5 1000 11 99 0"]
+        lines += [f"Q 5 {1000 + i} 8 2000000 SELECT {i}" for i in range(6)]
+        lines += ["Q 5 2000 22 50000 SELECT `x` FROM `y`", "F 5 2000 33 0", "F 5 3000 44 0", "R 5 50000000 0 0 0 7 12050000"]
+        (rec,) = whyslow.records(lines, site_of=lambda pid, codes: names.get(codes[0]))
+        self.assertEqual(rec.sites, {"SELECT ?": "app.py:43 n1", "SELECT … FROM y": "views.py:9 other"})
+        self.assertEqual(whyslow.details([rec])["top_query"]["site"], "app.py:43 n1")
+        n1 = next(f for f in whyslow.insights([rec]) if f["kind"] == "N+1")
+        self.assertTrue(n1["what"].endswith("· in app.py:43 n1"))
+        self.assertEqual([w.get("site") for w in whyslow.waterfall(rec) if w["kind"] == "sql"][:2], ["app.py:43 n1"] * 2)
+        self.assertIsNone(next(whyslow.records(lines)).sites)  # no resolver (not root, old Python): no sites, no harm
+
+    @unittest.skipUnless((3, 9) <= sys.version_info[:2] <= (3, 10), "call sites support CPython 3.9 and 3.10")
+    def test_call_sites_read_real_code_objects(self):
+        # the walk the bpftrace probe does, done on this test's own memory with the offsets the interpreter reported
+        o = whyslow.callsite_offsets(sys.executable)
+        rt = whyslow.runtime_address(os.getpid(), o)
+        self.assertEqual(rt, ctypes.addressof(ctypes.c_char.in_dll(ctypes.pythonapi, "_PyRuntime")))
+        u = lambda a: ctypes.c_uint64.from_address(a).value
+        main, t = u(rt + o["rt_main_thread"]), u(u(rt + o["rt_interp_head"]) + o["is_tstate_head"])
+        while t and u(t + o["ts_thread_id"]) != main:  # other tests leave threads running
+            t = u(t + o["ts_next"])
+        f = ctypes.c_uint64.from_address(t + o["ts_frame"]).value  # inline: a helper's frame would be the current one
+        codes = []
+        while f and len(codes) < whyslow.FRAMES:
+            codes.append(u(f + o["f_code"]))
+            f = u(f + o["f_back"])
+        me = sys._getframe().f_code
+        self.assertEqual(codes[0], id(me))
+        # read back through /proc/<pid>/mem: the stdlib frame is skipped, this test is the first app frame
+        path = os.path.relpath(me.co_filename) if me.co_filename.startswith(os.getcwd() + "/") else me.co_filename
+        stdlib = json.decoder.JSONDecoder.decode.__code__
+        self.assertEqual(whyslow.CallSites(o)(os.getpid(), [id(stdlib), id(me)]), f"{path}:{me.co_firstlineno} {me.co_name}")
+
     def test_sql_shape_hides_values(self):
         q = ("SELECT `a`.`id`, `a`.`email` FROM `a` WHERE `a`.`email` = 'bob@x.com' AND `a`.`n` IN (1, 2, 3) "
              "AND `a`.`t` = \"it's\" LIMIT 21")
@@ -185,6 +240,16 @@ class TestWhyslow(unittest.TestCase):
         sat = whyslow.saturation([(time.monotonic(), rec)], 2, time.monotonic() - 60)
         self.assertIn("that's a hang, not load", sat["advice"])
         self.assertNotIn("gunicorn -w", sat["advice"])
+
+    def test_connect_refused_fast_is_not_a_hang(self):
+        # the lab's /hang/ on a network that rejects 10.255.255.1 at once: the fix is the address, not a timeout
+        lines = [r"U 6 GET /hang/ HTTP/1.1", "C 6 100000 0 81 4400000 0", "R 6 6000000 0 5000000 0 0 0"]
+        (rec,) = whyslow.records(lines)
+        (fix,) = whyslow.insights([rec])
+        self.assertEqual((fix["kind"], fix["label"]), ("connect failed", "lost"))
+        self.assertEqual(fix["what"], "1 of 1 connects to ?:81 failed after 4.4 ms")
+        self.assertIn("refused or unreachable", fix["fix"])
+        self.assertEqual(whyslow.waterfall(rec)[0]["label"], "?:81 (refused or unreachable)")
 
     def test_reconnect_every_request(self):
         ms = 1000000

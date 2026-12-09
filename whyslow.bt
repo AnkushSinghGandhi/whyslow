@@ -119,6 +119,28 @@ uprobe:MYSQL_LIB:mysql_real_query
     @qptr[(uint64)tid] = arg1;
     @qlen[(uint64)tid] = arg2;
     @qstart[(uint64)tid] = nsecs;
+    // CALLSITE-BEGIN
+    // Which Python code sent this query: the code object of each frame, innermost first. Only pointers here;
+    // whyslow.py reads the names out of those code objects afterwards (they live as long as their module).
+    // MySQLdb lets go of the GIL around the call, so there is no "current" thread state to read: walk the
+    // interpreter's list instead, to the main thread's (a sync worker serves its requests there).
+    // whyslow.py fills in the offsets, found by asking the app's own interpreter.
+    if (pid == tid) {
+        $t = *(uint64 *)(*(uint64 *)(RT_ADDR + RT_INTERP_HEAD) + IS_TSTATE_HEAD);
+        $main = *(uint64 *)(RT_ADDR + RT_MAIN_THREAD);
+        unroll(4) {
+            if ($t != 0 && *(uint64 *)($t + TS_THREAD_ID) != $main) {
+                $t = *(uint64 *)($t + TS_NEXT);
+            }
+        }
+        $f = (uint64)0;
+        if ($t != 0) {
+            $f = *(uint64 *)($t + TS_FRAME);
+        }
+        FRAME_WALK
+        printf("F %d %lldFRAME_FMT\n", tid, @qstart[(uint64)tid] - @start[(uint64)tid], FRAME_ARGS);
+    }
+    // CALLSITE-END
 }
 
 uretprobe:MYSQL_LIB:mysql_real_query

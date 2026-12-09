@@ -33,12 +33,14 @@ KNOWN_PORTS = {80: "http", 443: "https", 3306: "mysql", 5432: "postgres", 6379: 
 MIN_REQS = 3  # a timing finding (GC) on fewer requests is likely a one-off, like a fresh worker's first request
 SPANS_MAX = 200  # shortcut: a request keeps its first 200 spans; spans live as long as the 60 s window, keep them only for the newest requests if memory bites at high traffic
 BASELINE_MIN = 5  # requests to an endpoint before "usually" means anything
+FRAMES = 24  # Python frames read per query; Django's ORM alone is ~12 deep, the app's frame sits above that
 
 # queries: {query shape: [count, wait_ns, duplicates]} where a duplicate is the same query with the same values again;
 # calls: {peer: [count, wait_ns]}; connects: {peer: [count, wait_ns, unanswered]}; each None when the request had none.
 # spans: tuple of (kind, off_ns, ns, label), kind in sql / call / connect / gc, or None.
-Rec = collections.namedtuple("Rec", "method path run_ns queued_ns offcpu_ns gc_ns sql sql_ns queries calls connects spans",
-                             defaults=(None, None, None, None))
+# sites: {query shape: "file:line function"}, the app code that sent its first query of that shape, or None.
+Rec = collections.namedtuple("Rec", "method path run_ns queued_ns offcpu_ns gc_ns sql sql_ns queries calls connects spans sites",
+                             defaults=(None, None, None, None, None))
 
 
 def parse_reqline(escaped: str) -> tuple:
@@ -115,6 +117,8 @@ def waterfall(r) -> list:
             rows.append({"kind": "python", "start_ms": (r.queued_ns + covered) / 1e6, "ms": gap / 1e6,
                          "label": "python (no query, call or GC)"})
         rows.append({"kind": kind, "start_ms": (r.queued_ns + off) / 1e6, "ms": ns / 1e6, "label": label})
+        if kind == "sql" and r.sites and label in r.sites:
+            rows[-1]["site"] = r.sites[label]  # shortcut: where the first query of this shape came from
         covered = max(covered, off + ns)
     gap = r.run_ns - covered
     if gap >= 1_000_000 and gap >= 0.05 * r.run_ns:
@@ -146,14 +150,17 @@ def format_line(method, path, run_ns, queued_ns, offcpu_ns, gc_ns, sql, sql_ns, 
     return line
 
 
-def records(lines, keep=None) -> Iterator[Rec]:
+def records(lines, keep=None, site_of=None) -> Iterator[Rec]:
     """Join bpftrace's lines by tid into one Rec per request. U = request line, Q = one query (text + time),
-    X = one outside call, C = one connect (handshake time, answered or not), G = one GC pause ≥ 1 ms,
-    R = the request's numbers (it comes last). keep, if given, collects every Rec (for --save).
-    Every Q/X/C/G line starts with the offset from when the request was accepted, so they can be ordered."""
+    F = the Python stack that sent a query, X = one outside call, C = one connect (handshake time, answered or
+    not), G = one GC pause ≥ 1 ms, R = the request's numbers (it comes last). keep, if given, collects every Rec
+    (for --save); site_of(pid, code pointers), if given, names the app code behind each query shape.
+    Every Q/F/X/C/G line starts with the offset from when the request was accepted, so they can be ordered."""
     # shortcut: bpftrace reads per-CPU buffers, so a Q/X printed microseconds before its R could arrive after it
     # and count toward that worker's next request; libbpf's ring buffer (one ordered buffer) fixes it in the rewrite
     reqs, queries, calls, connects, spans = {}, {}, {}, {}, {}
+    # an F line and its Q line share tid and offset; they can arrive in either order, so they're matched at R
+    stacks, firsts = {}, {}
     for raw in lines:
         line = raw.strip()
         if line.startswith("U "):
@@ -176,8 +183,16 @@ def records(lines, keep=None) -> Iterator[Rec]:
             # only a hash of the raw text (values included) is kept, never the text, to tell repeats from N+1
             # shortcut: a long query is compared by its last 199 bytes, so differences before that look like repeats
             q[2].add(hash(parts[5]))
+            firsts.setdefault(parts[1], {}).setdefault(shape, off)
             if len(spans.setdefault(parts[1], [])) < SPANS_MAX:
                 spans[parts[1]].append(("sql", off, ns, shape))
+        elif line.startswith("F "):
+            parts = line.split()
+            try:
+                off, codes = int(parts[2]), tuple(int(x) for x in parts[3:])
+            except (IndexError, ValueError):
+                continue
+            stacks.setdefault(parts[1], {})[off] = codes
         elif line.startswith("X "):
             parts = line.split()
             if len(parts) != 6:
@@ -206,7 +221,8 @@ def records(lines, keep=None) -> Iterator[Rec]:
             c[1] += ns
             c[2] += not answered
             if len(spans.setdefault(parts[1], [])) < SPANS_MAX:
-                spans[parts[1]].append(("connect", off, ns, name + ("" if answered else " (never answered)")))
+                failed = " (never answered)" if ns >= 1e9 else " (refused or unreachable)"
+                spans[parts[1]].append(("connect", off, ns, name + ("" if answered else failed)))
         elif line.startswith("G "):
             parts = line.split()
             if len(parts) != 4:
@@ -227,15 +243,20 @@ def records(lines, keep=None) -> Iterator[Rec]:
                 continue
             tid = parts[1]
             qs = {shape: [k, ns, k - len(seen)] for shape, (k, ns, seen) in queries.pop(tid, {}).items()}
+            stack, sites = stacks.pop(tid, {}), {}
+            for shape, off in firsts.pop(tid, {}).items():
+                site = site_of(int(tid), stack[off]) if site_of and off in stack else None
+                if site:
+                    sites[shape] = site
             rec = Rec(*reqs.pop(tid, ("?", "?")), *nums, qs or None, calls.pop(tid, None), connects.pop(tid, None),
-                      tuple(spans.pop(tid, ())) or None)
+                      tuple(spans.pop(tid, ())) or None, sites or None)
             if keep is not None and len(keep) < KEEP_MAX:
                 keep.append(rec._replace(spans=None))  # --save never needs spans
             yield rec
 
 
-def process(lines, gc_ok=True, keep=None) -> Iterator[str]:
-    for rec in records(lines, keep):
+def process(lines, gc_ok=True, keep=None, site_of=None) -> Iterator[str]:
+    for rec in records(lines, keep, site_of):
         yield format_line(*rec[:8], gc_ok=gc_ok, queries=rec.queries, calls=rec.calls, connects=rec.connects)
 
 
@@ -305,6 +326,12 @@ def merge(recs):
     return merged
 
 
+def site(recs, shape):
+    """The app code that sends this query shape most often; None when call sites are off."""
+    seen = collections.Counter(r.sites[shape] for r in recs if r.sites and shape in r.sites)
+    return seen.most_common(1)[0][0] if seen else None
+
+
 def details(recs) -> dict:
     """Per request on average: the query shape that cost the most time, the slowest outside calls and connects,
     the N+1 flag."""
@@ -315,7 +342,8 @@ def details(recs) -> dict:
     return {
         "q": round(sql),
         "n1": n1_flag(sql, max((k - d) / n for k, _, d in queries.values()) if queries else None),
-        "top_query": {"sql": top[0], "per_req": top[1][0] / n, "ms": top[1][1] / n / 1e6, "dups": top[1][2] / n} if top else None,
+        "top_query": {"sql": top[0], "per_req": top[1][0] / n, "ms": top[1][1] / n / 1e6, "dups": top[1][2] / n,
+                      "site": site(recs, top[0])} if top else None,
         "calls": [{"peer": name, "per_req": k / n, "ms": ns / n / 1e6}
                   for name, (k, ns) in sorted(calls.items(), key=lambda kv: -kv[1][1])[:3]],
         "connects": [{"peer": name, "per_req": k / n, "ms": ns / n / 1e6, "unanswered": failed}
@@ -368,17 +396,19 @@ def insights(recs, sat=None, limit=5) -> list:
         for shape, (k, ns, dups) in queries.items():
             each = ns / k / 1e6
             distinct = (k - dups) / n
+            where = site(rs, shape)
+            at = f" · in {where}" if where else ""
             if distinct >= N1_REPEAT:  # one query per item: batching makes it about one query
                 tail = ", mostly round trip)" if rtt and each <= 2 * rtt else ")"
-                add("N+1", name, (distinct - 1) * each, n, f"{times(distinct)} {shape} ({fmt_ms(each)} each{tail}",
+                add("N+1", name, (distinct - 1) * each, n, f"{times(distinct)} {shape} ({fmt_ms(each)} each{tail}{at}",
                     "batch it: select_related / prefetch_related, or one query with __in")
             if rtt and each >= 50 and each >= 10 * rtt:
                 add("slow query", name, (each - rtt) * k / n, n,
-                    f"{shape} took {fmt_ms(each)} each, {round(each / rtt)}× the fastest query ({fmt_ms(rtt)})",
+                    f"{shape} took {fmt_ms(each)} each, {round(each / rtt)}× the fastest query ({fmt_ms(rtt)}){at}",
                     "the database is doing the work, not the network: run EXPLAIN on it and look for a full scan "
                     "or a missing index")
             if dups / n >= 1:
-                add("duplicate", name, dups / n * each, n, f"{times(dups / n)} the same query again: {shape}",
+                add("duplicate", name, dups / n * each, n, f"{times(dups / n)} the same query again: {shape}{at}",
                     "same query, same values: run it once and reuse the result")
         for who, (k, ns) in calls.items():
             if k / n >= 2:
@@ -386,11 +416,16 @@ def insights(recs, sat=None, limit=5) -> list:
                     "call it once per request, batch the calls, or cache the answer")
         for who, (k, ns, unanswered) in connects.items():
             each = ns / k / 1e6
-            if unanswered or each >= 1000:  # nothing to save by tuning: the time is simply lost until something gives up
+            if each >= 1000:  # nothing to save by tuning: the time is simply lost until something gives up
                 add("hang", name, ns / n / 1e6, n,
                     f"connecting to {who} took {fmt_ms(each)}" + (f", {unanswered} of {k} never answered" if unanswered else ""),
                     "the other side isn't answering (network, VPN, firewall, a host that's down): fix that, and set a "
                     "short connect timeout so it fails fast instead of holding a worker", label="lost")
+            elif unanswered:  # failed fast: something answered "no" (refused, unreachable), so a timeout won't help
+                add("connect failed", name, ns / n / 1e6, n,
+                    f"{unanswered} of {k} connects to {who} failed after {fmt_ms(each)}",
+                    "the connection is refused or unreachable, not slow: check the host and port the app is set up "
+                    "with, that the service is running, and that the firewall lets it through", label="lost")
             elif k / n >= 0.8:
                 add("reconnect", name, k / n * each, n,
                     f"a new connection to {who} on {round(100 * k / n)}% of requests ({fmt_ms(each)} TCP handshake each)",
@@ -485,12 +520,12 @@ def render(recs, header, gc_ok=True, max_rows=20, sat=None, fixes=None) -> str:
     return "\n".join(out)
 
 
-def start_reader(lines, keep=None):
+def start_reader(lines, keep=None, site_of=None):
     """Read records on a thread (bpftrace's output blocks) and hand them over through a queue."""
     q = queue.Queue()
 
     def read():
-        for rec in records(lines, keep):
+        for rec in records(lines, keep, site_of):
             q.put((time.monotonic(), rec))
 
     reader = threading.Thread(target=read, daemon=True)
@@ -506,9 +541,9 @@ def drain(q, window):
         window.popleft()
 
 
-def top(lines, header, gc_ok=True, workers=1, keep=None, worker_pids=()):
+def top(lines, header, gc_ok=True, workers=1, keep=None, worker_pids=(), site_of=None):
     """Redraw a worst-first table of the last WINDOW_S seconds every 2 s."""
-    q, reader = start_reader(lines, keep)
+    q, reader = start_reader(lines, keep, site_of)
     window, started = collections.deque(), time.monotonic()
     while True:
         time.sleep(2)
@@ -523,9 +558,9 @@ def top(lines, header, gc_ok=True, workers=1, keep=None, worker_pids=()):
         print("\033[H\033[J" + render(recs, title, gc_ok, rows, sat, fixes), flush=True)
 
 
-def make_server(lines, header, gc_ok, port, workers=1, keep=None, worker_pids=()):
+def make_server(lines, header, gc_ok, port, workers=1, keep=None, worker_pids=(), site_of=None):
     """Local dashboard: / serves dashboard.html, /data the current window as JSON (the page polls it)."""
-    q, reader = start_reader(lines, keep)
+    q, reader = start_reader(lines, keep, site_of)
     window, lock, started = collections.deque(), threading.Lock(), time.monotonic()
     with open(os.path.join(HERE, "dashboard.html"), "rb") as f:
         page = f.read()
@@ -641,13 +676,148 @@ def mysql_client_lib(pids):
     return m.group(1) if m else None
 
 
-def fill_script(template: str, python_bin, mysql_lib=None) -> str:
-    """Put the binaries into the template; drop a block whose binary isn't there (its probe couldn't attach)."""
+# Run by the app's own interpreter, as a separate process: finds where that CPython build keeps what the call-site
+# probe walks (thread states, frames, code objects, strings) by looking in its own memory for pointers and values
+# it already knows. Asking the interpreter beats a table of offsets per Python version and distro build.
+OFFSETS_PROBE = r'''
+import ctypes, json, sys, sysconfig, threading
+if not (3, 9) <= sys.version_info[:2] <= (3, 10):
+    print("{}")  # 3.11 moved frames out of the thread state; 3.8 has no PyInterpreterState_Get
+    sys.exit()
+api = ctypes.pythonapi
+api.PyThreadState_Get.restype = api.PyInterpreterState_Get.restype = ctypes.c_void_p
+def find(base, size, value, kind=ctypes.c_uint64):
+    return next((o for o in range(0, size, ctypes.sizeof(kind)) if kind.from_address(base + o).value == value), None)
+rt = ctypes.addressof(ctypes.c_char.in_dll(api, "_PyRuntime"))
+interp, ts, main = api.PyInterpreterState_Get(), api.PyThreadState_Get(), threading.main_thread().ident
+me, ts_frame = id(sys._getframe()), None
+for o in range(0, 512, 8):  # a plain loop: calling a Python function here would make that the current frame
+    if ctypes.c_uint64.from_address(ts + o).value == me:
+        ts_frame = o
+        break
+seen = {}
+def other():  # a new thread's state goes in front of ours, so its `next` points at ours
+    seen["next"] = find(api.PyThreadState_Get(), 512, ts)
+t = threading.Thread(target=other)
+t.start()
+t.join()
+ns = {"sys": sys}
+exec(compile("\n" * 12344 + "def f():\n    return sys._getframe()", "probe", "exec"), ns)
+f = ns["f"]()
+s = "whyslow-probe-string-of-37-characters"
+data = ctypes.string_at(id(s), 128).find(s.encode())
+maps = [l.split() for l in open("/proc/self/maps")]
+path = next(m[-1] for m in maps if int(m[0].split("-")[0], 16) <= rt < int(m[0].split("-")[1], 16))
+base = next(int(m[0].split("-")[0], 16) for m in maps if m[-1] == path and m[2] == "00000000")
+print(json.dumps({
+    "rt_file": path, "rt_from_base": rt - base, "rt_interp_head": find(rt, 2048, interp),
+    "rt_main_thread": find(rt, 2048, main), "is_tstate_head": find(interp, 256, ts), "ts_next": seen["next"],
+    "ts_thread_id": find(ts, 512, main), "ts_frame": ts_frame,
+    "f_back": find(id(f), 128, id(f.f_back)), "f_code": find(id(f), 128, id(f.f_code)),
+    "co_filename": find(id(f.f_code), 256, id(f.f_code.co_filename)),
+    "co_name": find(id(f.f_code), 256, id(f.f_code.co_name)),
+    "co_firstlineno": find(id(f.f_code), 256, 12345, ctypes.c_int32),
+    "str_len": find(id(s), data, len(s)), "str_data": data, "stdlib": sysconfig.get_paths()["stdlib"],
+}))
+'''
+
+
+def callsite_offsets(python_bin) -> dict:
+    """Where this interpreter keeps what the call-site probe needs; {} when the probe can't run on it."""
+    try:
+        out = subprocess.run([python_bin, "-I", "-c", OFFSETS_PROBE], capture_output=True, text=True, timeout=30).stdout
+        offsets = json.loads(out or "{}")
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return {}
+    return offsets if offsets and None not in offsets.values() else {}
+
+
+def runtime_address(pid, offsets):
+    """Where _PyRuntime sits in this worker: its file's load address plus the offset the probe measured."""
+    # all workers are forks of one master, so the address found in one worker fits them all
+    with open(f"/proc/{pid}/maps") as f:
+        for line in f:
+            parts = line.split()
+            if parts[-1] == offsets["rt_file"] and parts[2] == "00000000":
+                return int(parts[0].split("-")[0], 16) + offsets["rt_from_base"]
+    return None
+
+
+class CallSites:
+    """Names the app code behind a query from the code objects bpftrace saw (innermost frame first): the first
+    one that isn't the standard library or an installed package. Reads the worker's memory, so it needs root."""
+
+    def __init__(self, offsets):
+        self.o, self.names, self.mem, self.cwd = offsets, {}, {}, {}
+
+    def read(self, pid, addr, size):
+        if pid not in self.mem:
+            self.mem[pid] = open(f"/proc/{pid}/mem", "rb", buffering=0)
+        self.mem[pid].seek(addr)
+        return self.mem[pid].read(size)
+
+    def word(self, pid, addr, size=8):
+        return int.from_bytes(self.read(pid, addr, size), "little")
+
+    def text(self, pid, ptr):
+        # shortcut: compact ASCII strings only (nearly every path and name); anything else reads as unknown
+        n = self.word(pid, ptr + self.o["str_len"])
+        return self.read(pid, ptr + self.o["str_data"], n).decode("ascii") if 0 < n < 4096 else None
+
+    def code(self, pid, ptr):
+        """(file, line the function starts on, function name) of one code object, cached by address."""
+        # shortcut: a freed code object's address can be reused by another; rare outside exec()/eval()-heavy apps
+        if (pid, ptr) not in self.names:
+            try:
+                self.names[(pid, ptr)] = (self.text(pid, self.word(pid, ptr + self.o["co_filename"])),
+                                          self.word(pid, ptr + self.o["co_firstlineno"], 4),
+                                          self.text(pid, self.word(pid, ptr + self.o["co_name"])))
+            except (OSError, ValueError, OverflowError, UnicodeDecodeError):  # a stale or bad pointer
+                self.names[(pid, ptr)] = None
+        return self.names[(pid, ptr)]
+
+    def __call__(self, pid, codes):
+        for ptr in codes:
+            if not ptr:
+                break
+            path, line, name = self.code(pid, ptr) or (None, 0, None)
+            if not path or not name or path.startswith("<") or path.startswith(self.o["stdlib"] + "/") \
+                    or "/site-packages/" in path or "/dist-packages/" in path:
+                continue
+            if pid not in self.cwd:
+                try:
+                    self.cwd[pid] = os.readlink(f"/proc/{pid}/cwd")
+                except OSError:
+                    self.cwd[pid] = ""
+            cwd = self.cwd[pid]
+            # shortcut: the line the function starts on, not the line that ran the query (that needs f_lasti
+            # and the code's line table)
+            return f"{os.path.relpath(path, cwd) if cwd and path.startswith(cwd + '/') else path}:{line} {name}"
+        return None
+
+
+def fill_script(template: str, python_bin, mysql_lib=None, callsite=None) -> str:
+    """Put the binaries into the template; drop a block whose binary isn't there (its probe couldn't attach).
+    callsite = the offsets from callsite_offsets() plus "rt", _PyRuntime's address in the workers; None drops the
+    call-site walk."""
     for tag, placeholder, path in (("GC", "PYTHON_BIN", python_bin), ("SQL", "MYSQL_LIB", mysql_lib)):
         if path:
             template = template.replace(placeholder, path)
         else:
             template = re.sub(rf"// {tag}-BEGIN.*?// {tag}-END\n", "", template, flags=re.S)
+    if not callsite:
+        return re.sub(r"[ \t]*// CALLSITE-BEGIN.*?// CALLSITE-END\n", "", template, flags=re.S)
+    # bpftrace 0.14 can't index variables in a loop, so the walk is written out: one code pointer per frame
+    walk = "".join(f"        $c{i} = (uint64)0;\n"
+                   f"        if ($f != 0) {{ $c{i} = *(uint64 *)($f + {callsite['f_code']}); "
+                   f"$f = *(uint64 *)($f + {callsite['f_back']}); }}\n" for i in range(FRAMES))
+    for placeholder, value in (("        FRAME_WALK\n", walk), ("FRAME_FMT", " %lld" * FRAMES),
+                               ("FRAME_ARGS", ", ".join(f"$c{i}" for i in range(FRAMES))),
+                               ("RT_ADDR", callsite["rt"]), ("RT_INTERP_HEAD", callsite["rt_interp_head"]),
+                               ("RT_MAIN_THREAD", callsite["rt_main_thread"]), ("IS_TSTATE_HEAD", callsite["is_tstate_head"]),
+                               ("TS_THREAD_ID", callsite["ts_thread_id"]), ("TS_NEXT", callsite["ts_next"]),
+                               ("TS_FRAME", callsite["ts_frame"])):
+        template = template.replace(placeholder, str(value))
     return template
 
 
@@ -688,12 +858,18 @@ def main():
 
     gc_bin = next((p for p in python_binaries(pids[0]) if has_gc_probes(p)), None)
     sql_lib = mysql_client_lib(pids)
+    # call sites ride on the query probe, and need a CPython whose layout the offsets probe understands
+    offsets = callsite_offsets(python_binaries(pids[0])[0]) if sql_lib else {}
+    rt = runtime_address(wpids[0], offsets) if offsets else None
+    callsite = dict(offsets, rt=rt) if rt else None
+    site_of = CallSites(callsite) if callsite else None
     with open(os.path.join(HERE, "whyslow.bt")) as f:
-        prog = fill_script(f.read(), gc_bin, sql_lib)
+        prog = fill_script(f.read(), gc_bin, sql_lib, callsite)
     gc_note = f"gc via {gc_bin}" if gc_bin else "gc n/a (python built without USDT probes)"
     sql_note = f"sql text via {sql_lib}" if sql_lib else "sql text n/a (no MySQL client library)"
+    site_note = "call sites on" if callsite else "call sites n/a (needs CPython 3.9/3.10 and sql text)"
     print(f"whyslow: watching :{args.port} ({workers} worker{'s' if workers > 1 else ''}, pids {', '.join(map(str, pids))})"
-          f" · db :{args.db} · {gc_note} · {sql_note}", file=sys.stderr)
+          f" · db :{args.db} · {gc_note} · {sql_note} · {site_note}", file=sys.stderr)
 
     cmd = ["bpftrace", "-B", "line", "-e", prog, str(args.port), str(args.db)]
     if gc_bin:
@@ -714,16 +890,16 @@ def main():
     try:
         if args.web:
             try:
-                server = make_server(proc.stdout, header, bool(gc_bin), args.web, workers, keep, wpids)
+                server = make_server(proc.stdout, header, bool(gc_bin), args.web, workers, keep, wpids, site_of)
             except OSError as e:
                 proc.terminate()
                 sys.exit(f"whyslow: can't serve the dashboard on :{args.web}: {e.strerror}")
             print(f"whyslow: dashboard at http://127.0.0.1:{args.web}/ · Ctrl-C to quit", file=sys.stderr)
             server.serve_forever()
         elif args.top:
-            top(proc.stdout, header, bool(gc_bin), workers, keep, wpids)
+            top(proc.stdout, header, bool(gc_bin), workers, keep, wpids, site_of)
         else:
-            for out in process(proc.stdout, gc_ok=bool(gc_bin), keep=keep):
+            for out in process(proc.stdout, gc_ok=bool(gc_bin), keep=keep, site_of=site_of):
                 print(out, flush=True)
     except KeyboardInterrupt:
         pass  # Ctrl-C also reaches bpftrace, which exits

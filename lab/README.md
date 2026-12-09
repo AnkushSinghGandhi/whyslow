@@ -23,9 +23,12 @@ Prove the probe on a local gunicorn sync worker + MySQL.
    - `curl -s 127.0.0.1:8000/gc/` → gc > 0 ms
    - `curl -s 127.0.0.1:8000/api/` → off-cpu ≈ 600 ms · `127.0.0.1:8001 2× 600ms`
    - `curl -s 127.0.0.1:8000/hang/` → `connect 10.255.255.1:81 1× 3000ms (1 unanswered)`, and a "hang" in Fix first
+     (a network that rejects that address at once gives a `connect failed` in a few ms instead: refused, not slow)
    - `curl -s 127.0.0.1:8000/n1/` then `curl -s 127.0.0.1:8000/slowq/` a few times → Fix first shows
      `slow query`: `SELECT SLEEP(?) took 500 ms each, …× the fastest query` (the DB is doing the work, not the network)
    - `--web`: click a recent request → waterfall; for `/n1/` it shows 30 `SELECT ?` rows in order
+   - call sites (CPython 3.9/3.10): each query says which function sent it, `↳ app.py:43 n1`, and Fix first
+     ends with `· in app.py:43 n1`; the startup line says `call sites on`
    - send 5 `/slow/` one at a time, then the 5-at-once loop → the later ones say
      `usually 1.0 s: +… waiting for a worker`
    - Control: restart gunicorn with `-w 5`, repeat the `slow/` loop → every queued ≈ 0 ms

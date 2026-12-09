@@ -150,6 +150,7 @@
   .track { position: relative; height: 12px; background: var(--surface-0); border-radius: 3px; overflow: hidden; }
   .wf-bar { position: absolute; top: 0; bottom: 0; min-width: 2px; border-radius: 3px; background: var(--part-cpu); }
   .wf-time { white-space: nowrap; font-variant-numeric: tabular-nums; font-size: 12px; color: var(--text-secondary); }
+  .wf-site { overflow: hidden; text-overflow: ellipsis; font-size: 11px; color: var(--text-secondary); }
 </style>
 </head>
 <body>
@@ -272,6 +273,7 @@
     const lines = [];
     const t = r.top_query;
     if (t) lines.push(`↳ ${times(t.per_req)} · ${fmt(t.ms)}${t.dups >= 1 ? ` · ${times(t.dups)} repeats` : ""} · ${t.sql}`);
+    if (t && t.site) lines.push(`↳ sent from ${t.site}`);
     for (const c of r.calls) lines.push(`↳ ${c.peer} · ${times(c.per_req)} · ${fmt(c.ms)}`);
     for (const c of r.connects) lines.push(`↳ connect ${c.peer} · ${times(c.per_req)} · ${fmt(c.ms)}${c.unanswered ? ` · ⚠ ${c.unanswered} unanswered` : ""}`);
     for (const text of lines) {
@@ -313,7 +315,8 @@
       const li = el("li");
       const labelText = `${w.kind} · ${w.label}`;
       const label = el("span", "wf-label", labelText);
-      label.title = labelText;  // full text when the line is cut off
+      label.title = w.site ? `${labelText}\n${w.site}` : labelText;  // full text when the line is cut off
+      if (w.site) label.append(el("div", "wf-site", `↳ ${w.site}`));
       const track = el("span", "track");
       const bar = el("span", "wf-bar");
       bar.style.left = `${Math.max(0, Math.min(100, 100 * w.start_ms / totalMs))}%`;
